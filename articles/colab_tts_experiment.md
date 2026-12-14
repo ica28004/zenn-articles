@@ -3,7 +3,7 @@ title: "VRAM 6GBから始めた自作TTS実験記：公開データセット検�
 emoji: "🎙️"
 type: "tech"
 topics: ["python", "tts", "googlecolab", "machinelearning", "audio"]
-published: false
+published: true
 ---
 
 ## はじめに
