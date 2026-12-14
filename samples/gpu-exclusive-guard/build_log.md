@@ -78,7 +78,7 @@
   - 並列 6 リクエスト（1件目 `inference` 保持中に 5 件同時送信）→ `200 OK` 1件（`elapsed=812.0ms`, `hold_ms=796.0`）、`409 Conflict` 5件（`0.0〜15.0ms` で即時拒否）
   - 例外解放テスト（`fail=true`）→ `HTTP 500` 応答かつ `locked=False` 確認、直後の `inference` が `HTTP 200`（`hold_ms=171.0ms`）で正常復帰
 - 画面レイアウト検証（ヘッドレスブラウザ）：
-  - 最小構成 `demo.html`（`LOG REPLAY` 状態）で `1280x1248`（全 9 イベント・赤スパイク・`500` マーカー表示）およびモバイル `375x812`（`innerWidth=375`, `scrollWidth=375`）で横はみ出しゼロを確認
+  - 最小構成 `demo.html`（`LOG REPLAY` 状態）で PC 幅 `1280x1248`（全 9 イベント・赤スパイク・`500` マーカー表示、`innerWidth=1280`, `scrollWidth=1280`）の表示崩れなしを確認
 - 実機 GPU/VRAM 計測（`NVIDIA GeForce GTX 1660 Ti` / 6144 MiB、`PyTorch 2.1.2+cu121`、`real_vram_log.jsonl` 9 行）：
   - `idle_no_torch` / `guard_release_no_torch`：`nvidia-smi` `1293` / `4674 MiB`、保持〜解放 `2.051 ms`（`torch_allocated_mib=null`）
   - `cuda_init_baseline`：`nvidia-smi` `1357` / `4610 MiB`（`import torch` `5.1 s`、初回コールド実測は `21.36 s`）
