@@ -3,7 +3,7 @@ title: "単一GPUのVRAM競合を409 Conflictで防ぐ最小排他ガード実�
 emoji: "🛡️"
 type: "tech"
 topics: ["python", "fastapi", "gpu", "pytest", "concurrency"]
-published: false
+published: true
 ---
 
 ## はじめに
