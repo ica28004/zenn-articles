@@ -1,4 +1,12 @@
-"""Unit and API tests for GpuExclusiveGuard and 409 Conflict handling."""
+"""Unit and API tests for GpuExclusiveGuard and 409 Conflict handling.
+
+記事との対応（vram_exclusive_guard.md）:
+- 2-3 単体テスト（pytest 11 件）:
+  - 排他ユニット 7 件 + FastAPI 統合 4 件 = 計 11 件で合否確認を担当
+  - cleanup_hook=lambda: None と time.sleep を使い、論理排他と HTTP 契約のみを高速検証
+- 3 章との境界:
+  - TestClient でインメモリ実行するため、ローカル JSONL 再生専用の demo.html とは連動しない
+"""
 
 from __future__ import annotations
 
@@ -18,6 +26,8 @@ if str(_HERE) not in sys.path:
 from app import create_app  # noqa: E402
 from guard import GpuExclusiveGuard, ResourceBusyError  # noqa: E402
 
+
+# === 記事 2-3: 排他ユニットテスト（7 件） ===
 
 def test_acquire_and_release_updates_state_and_counters() -> None:
     guard = GpuExclusiveGuard(cleanup_hook=lambda: None)
@@ -76,6 +86,7 @@ def test_concurrent_conflict_returns_busy_error() -> None:
         assert guard.snapshot()["mode"] == "training"
 
 
+# 記事 2-3: threading.Barrier(10) で 10 スレッド同時突入させ、勝者が厳密に 1 件だけになることを検証
 def test_parallel_burst_allows_exactly_one_winner() -> None:
     guard = GpuExclusiveGuard(cleanup_hook=lambda: None)
     workers = 10
@@ -160,6 +171,8 @@ def test_invalid_mode_raises_value_error() -> None:
         guard.acquire("unknown")
 
 
+# === 記事 2-3: FastAPI 統合テスト（4 件） ===
+
 def test_api_demo_and_status_endpoints() -> None:
     client = TestClient(create_app(GpuExclusiveGuard(cleanup_hook=lambda: None)))
     for path in ("/", "/demo"):
@@ -173,6 +186,7 @@ def test_api_demo_and_status_endpoints() -> None:
     assert "counters" in body
 
 
+# 記事 2-3: 6 スレッド並列突入で 200×1 / 409×5（active_mode・active_run_id 付き）を検証
 def test_api_concurrent_requests_return_409() -> None:
     guard = GpuExclusiveGuard(cleanup_hook=lambda: None)
     client = TestClient(create_app(guard))

@@ -8,51 +8,50 @@ published: false
 
 ## はじめに
 
-> **この記事の3行まとめ**
-> 1. 単一GPU・限られたVRAM環境では、重い処理をキューで待つより**単一スロットの排他ロックで即座に `409 Conflict` を返す（Fail-Fast）**方が、OOMや共有メモリ退避による失速を防ぎやすい。
-> 2. 排他ロジック（`guard.py` / `app.py`）と単独監視HTML（`demo.html`）を作成し、`pytest` 11件の単体テストに加えて実機GPU（VRAM 6GB）で確保中・解放後の実測値を取った。
-> 3. 検証の過程で、遅延 `import torch` が初回 **21.36秒** かかりロック解放を詰まらせる罠を実測で見つけ、`sys.modules.get("torch")` 参照へ切り替えて解消した。
+単一 GPU（VRAM 6GB）の 1 マシンで音声生成（推論）と声のモデル作成（学習）を同時実行したところ動作が不安定になりました。潤沢ではない環境で処理のやり直しを減らすため、**「動いている処理は落とさず、後続は `409 Conflict` で逃がし、例外時もロックは残さない」** 最小の門番（排他ガード）を作り、AI を使って単体テスト・実機計測・ログ再生 HTML まで検証した記録です。
 
-単一GPU（VRAM 6GB）の1マシンで、音声生成（推論）と声のモデル作成（学習）を同時に回していたところ動作が不安定になり、ボトルネック解消の方法を検討しました。
-
-そこで、処理を RAM へ逃がしたり VRAM の限界まで詰めたりするのではなく、順番待ちもさせずに先着1枠だけ専用で通し、使用中のリクエストは `409 Conflict` で即座に逃がして終了時（例外時を含む）に必ず枠を返す逃げ方を最小サンプルとして実装・実測しました。潤沢ではない単一GPU環境で処理のやり直しを減らすため、動いている処理は落とさず最後まで安全に終わらせ、後続は `409 Conflict` で即座に逃がし、例外時もロックだけは残さない仕組みとして作りました。本記事では、その設計から単体テスト・実機計測・AI での検証の進め方までを順に整理します。
+- **検証の役割分担**：合否確認は **`pytest` 11 件**と実機計測（**`measure_real_vram.py`**）が担当し、**`demo.html`** は実測 JSONL ログから波形とイベントを再現する体験・再生専用にしました。
+- **実測で見つけた罠と学び**：遅延 `import torch`（初回 **21.36 秒**）を `sys.modules.get("torch")` で回避した修正と、目的を言語化しきれず HTML がエミュレーター化した AI 活用の四苦八苦も振り返ります。
 
 ---
 
-## 第1部：仕組みとその実装、テストの考え方
+## 1. 背景と検証の流れ：VRAM 6GB に「門番」を置くまで
 
-### 1. 排他ロジック作成
+限られた VRAM（6GB）で重い推論と学習が重なると、OOM や共有メモリ退避による失速で実行中の処理ごとやり直しになりがちです。そこで本サンプルでは **「1 つのバックエンドプロセス内に推論・学習エンドポイントが同居する個人・少人数ツール」** を前提に、順番待ちキューではなく **先着 1 枠・使用中は即 `409 Conflict`（Fail-Fast）** を選びました。
 
-#### なぜキューイングではなく `409 Conflict` にしたのか
+- **タイムアウト連鎖を防ぐ**：数分〜数十分かかる学習を HTTP のまま待たせず、占有中の `active_mode` / `active_run_id` を UI へ即通知し「終了後に再実行」を促せる（短い推論を順番にさばきたい用途ならジョブキューが向きます）。
+- **異常系の解放を単純に保つ**：単一スロットのロックと `finally` 解放に責務を絞れ、ゾンビロックを追いやすい。
+- **前提の境界**：プロセス内 `threading.Lock` のため、別プロセス起動の推論・学習や複数ワーカー構成の競合は対象外です（別プロセス間ロックが必要）。
 
-ローカル検証ツールや少人数向けWebUIのバックエンドでは、リクエストをキューに積んで待たせるよりも、**「今まさに別の重い処理がGPUを使っている」ことを `409 Conflict` で即座に返す（Fail-Fast）** 設計にしました。
+AI と協働しながら、次の 4 段階で検証を進めました。
 
-- **待ち行列によるタイムアウト連鎖を防げる**：数秒〜数十分かかる処理をHTTPのまま待たせると、クライアント側のタイムアウト後に裏でジョブだけ走り続ける事故が起きやすい。
-- **UIへ実行中ジョブをそのまま伝えられる**：`409` のJSONボディに `active_mode` と `active_run_id` を含めることで、画面側に「何が占有しているか」を表示できる。
-- **異常系の解放が単純になる**：単一スロットのロックと `finally` 解放だけに責務を絞れるため、ゾンビロックを追いやすい。
+1. 標準ライブラリのみの排他ガード（`guard.py`）と最小 FastAPI サーバー（`app.py`）を切り出し実装。
+2. `pytest` 11 件（`test_guard.py`）で同時突入・例外解放・`409` 応答の契約を確認。
+3. 実機 GPU（GTX 1660 Ti / VRAM 6GB）で `measure_real_vram.py` と実サーバー負荷を計測し、`real_vram_log.jsonl`（9 イベント）を取得。
+4. 検証結果を疑似体験できる実測ログ再生専用ビューア（`demo.html`）を作成。
+
+---
+
+## 2. 排他ガードの設計・実装と検証
+
+### 2-1. 排他フローと実装ポイント
 
 ```mermaid
 flowchart TD
-    A["HTTPリクエスト到着<br/>POST /api/jobs/inference または /training"] --> B{"threading.Lock 内で<br/>active_lease を確認"}
-    B -- "使用中 (locked)" --> C["conflict カウンター加算<br/>イベント履歴へ 409 記録"]
-    C --> D["即座に HTTP 409 Conflict 返却<br/>active_mode / active_run_id を通知"]
-    B -- "空き (idle)" --> E["run_id 発行 & スロット確保"]
-    E --> F["処理実行 (try)"]
-    F -- "正常終了" --> G["cleanup_hook 実行 & ok 加算<br/>HTTP 200 OK 返却"]
-    F -- "例外発生 (except BaseException)" --> H["cleanup_hook 実行 & error_released 加算<br/>HTTP 500 返却"]
-    G --> I["finally: active_lease = None で必ず解放"]
-    H --> I
+    A["POST /api/jobs/inference または /training"] --> B{"threading.Lock 内で<br/>active_lease 確認"}
+    B -- "使用中" --> C["conflict 加算・履歴記録<br/>即 HTTP 409 Conflict 返却"]
+    B -- "空き" --> D["run_id 発行 & 確保"]
+    D --> E["処理実行 (try)"]
+    E -- "正常" --> F["cleanup_hook & ok 加算 / 200"]
+    E -- "例外 (BaseException)" --> G["cleanup_hook & error_released 加算 / 500"]
+    F --> H["finally: active_lease = None で解放"]
+    G --> H
 ```
 
-#### `guard.py` と `app.py` の設計ポイント
-
-排他ガード本体（[guard.py](https://github.com/ica28004/zenn-articles/blob/main/samples/gpu-exclusive-guard/guard.py)）は Python 標準ライブラリだけで構成し、FastAPI サンプル（[app.py](https://github.com/ica28004/zenn-articles/blob/main/samples/gpu-exclusive-guard/app.py)）と分離しています。
-
-1. **`threading.Lock` による原子的チェックと確保**：`acquire()` 内で空き確認と `Lease` 登録を同一ロック区間に閉じ込め、複数スレッドの同時突入でも通過するのは1件だけに限定。
-2. **`hold()` コンテキストマネージャと `except BaseException`**：通常終了は `ok`、例外時は `error_released` を記録して確実にロックを解放。
-3. **`run_id` 照合による誤解放防止**：`release(lease)` は保持中の `active_lease.run_id` と一致するときのみ解除するため、二重解放や古いリースの遅延解放で別ジョブのロックを壊さない。
-4. **`cleanup_hook` 例外時の防御**：`release()` 内の `finally:` で `self._active_lease = None` を実行し、クリーンアップ処理が失敗してもデッドロックさせない。
-5. **FastAPI 側は同期 `def` エンドポイントにする**：ダミー負荷に `time.sleep()` を使う際、`async def` にするとイベントループ自体が停止してリクエストが直列化し、`409 Conflict` が再現しなくなるため、同期 `def` にしてスレッドプール上で並列到達させる。
+- **原子的確保（`guard.py`）**：`acquire()` 内で空き確認と `Lease` 登録を `threading.Lock` 内に閉じ込め、同時突入の勝者を 1 件に限定（許可モード：`inference` / `training` / `swap`）。
+- **例外解放と誤解放防止**：`hold()` の `except BaseException` と `release()` 内の `finally: self._active_lease = None` で `cleanup_hook` 失敗時もデッドロックを防ぎ、`run_id` 一致時のみ解除して二重・旧リース解放を防止。
+- **VRAM 回収の注意点**：`guard.py` が保証するのは**ロック解放と `empty_cache()` 呼び出しまで**です。呼び出し側のスコープに CUDA テンソルや常駐モデルの参照が残ったままだと `empty_cache()` 時点で VRAM は下がらないため、ジョブ関数を分離するか `try/finally` で参照破棄（`del`）してから `hold()` を抜ける設計が必要です。
+- **FastAPI 側（`app.py`）**：`time.sleep` ダミー負荷で並列到達させるため同期 `def` エンドポイントを採用し、`GET /` と `GET /demo` の両方で `demo.html` を配信（不在時は `404`）。
 
 ```python
 @contextmanager
@@ -68,28 +67,13 @@ def hold(self, mode: str, *, request_id: str | None = None) -> Iterator[Lease]:
         self.release(lease, failed=False)
 ```
 
-#### 初回 `import torch`（21.36秒）の回避
+### 2-2. 初回 `import torch`（21.36 秒）の回避
 
-最初の実装では、`default_cleanup_vram()` の中で毎回 `import torch` を遅延インポートしていました。ところが、PyTorch が入っている環境でダミー負荷のライブサーバー検証を走らせたところ、初回リクエスト解放時に `httpx.ReadTimeout`（5秒）が発生しました。
+当初は `default_cleanup_vram()` 内で遅延 `import torch` していましたが、ダミー負荷サーバーの初回解放で `httpx.ReadTimeout`（5 秒）が発生しました。単体計測すると `import torch` は初回コールドで **21.36 秒**、OS キャッシュ有効時の再計測でも **5.337 秒**（後述の実機計測スクリプト実行時は **5.1 秒**）かかりました。
 
-原因を切り分けて `import torch` 単体の所要時間を測ると、手元環境のコールドスタートでは **21.36秒** かかっていました（OSキャッシュが効いた後の再インポートでも **5.337秒**）。ロック内でこの遅延が起きると、解放完了まで後続の処理もクライアントも待たされます。
-
-よく考えれば、**プロセス内にまだ `torch` が読み込まれていないなら、PyTorch の CUDA キャッシュも確保されていない** はずです。そこで `sys.modules.get("torch")` を参照し、すでに読み込み済みのときだけ `torch.cuda.empty_cache()` を呼ぶように修正しました。
+本番で一度 `torch` を読み込んだ後は通常どおり `empty_cache()` が動きますが、`torch` 未使用のテストやモデル未ロード経路で不要な遅延インポートを踏み抜かないよう、`sys.modules.get("torch")` で読込済みのときだけ解放する形へ修正しました。
 
 ```python
-# 修正前：ダミーサーバーなど torch 未使用時でも初回解放で遅延インポートが走る
-def default_cleanup_vram() -> None:
-    gc.collect()
-    try:
-        import torch  # 手元実測で初回 21.36秒
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except ImportError:
-        pass
-```
-
-```python
-# 修正後：すでに読み込まれている場合のみ CUDA キャッシュを解放
 def default_cleanup_vram() -> None:
     """Trigger Python GC and release CUDA cache if PyTorch is already loaded."""
     gc.collect()
@@ -98,195 +82,116 @@ def default_cleanup_vram() -> None:
         torch.cuda.empty_cache()
 ```
 
----
+### 2-3. 単体テスト（`pytest` 11 件）
 
-### 2. 実測用の単独画面作成
-
-APIの応答や競合スパイクを目視で確認し、そのまま証跡として残せるよう、外部CDN・ビルド不要の単体HTML（[demo.html](https://github.com/ica28004/zenn-articles/blob/main/samples/gpu-exclusive-guard/demo.html)）を作成しました。
-
-#### `API CONNECTED` と `STANDALONE SIM` の 2 モード
-
-`demo.html` は開き方に応じて通信モードを自動で切り替えます。
-
-| モード表示 | 発動条件 | 動作内容 |
-| :--- | :--- | :--- |
-| **`API CONNECTED`** | `uvicorn app:app` 起動中の `http://127.0.0.1:8000/` から閲覧 | 250ms 間隔で `/api/status` をポーリングし、各操作で実際の FastAPI エンドポイントへ `POST` |
-| **`STANDALONE SIM`** | `demo.html` を `file://` で直接開いた場合や API 未接続時 | ブラウザ内のインメモリ疑似ロックへ自動フォールバックし、サーバー無しでも一通りの画面挙動を体験可能 |
-
-#### 操作ボタンと状態連動波形の役割
-
-- **上部ステータス＆累計カウンター**：現在の実行モード（`IDLE` / `INFERENCE` / `TRAINING`）、ロック状態バッジ（`UNLOCKED` / `LOCKED` / `LOCKED / 409` / `500 RELEASED`）、`active_run_id`、`HOLD ELAPSED`、`200 OK` / `409 Conflict` / `例外解放` の累計数を表示します。
-- **各ボタンの役割**：
-  - `推論開始` / `学習開始`：それぞれ `POST /api/jobs/inference`（1200ms）・`POST /api/jobs/training`（2200ms）を送信し、ロック保持中の挙動を確認する。
-  - `連打テスト（競合再現）`：1件目の `training` を確保した 60ms 後に 5 件を並列送信し、`200 OK` と `409 Conflict` の同時発生を再現する。
-  - `例外解放テスト (fail=true)`：擬似例外を発生させて `HTTP 500` を返し、ロックが確実に解放されることを確かめる。
-  - `証跡ログ保存`（`JSON` / `TXT`）：表示中のカウンターとタイムスタンプ付きイベント履歴をそのままダウンロードする。
-  - `カウンター初期化`：`POST /api/reset`（ロック中は `409` で拒否）。
-- **HTML5 Canvas 状態連動波形**：待機中は緑の低振幅、推論・学習中はオレンジ系の高振幅、`409 Conflict` 発生時は赤スパイク＋`409` マーカー、例外解放時は破線マーカーを流します。※なお、この波形は **実GPUのハードウェア計測値ではなく、排他ロック状態とHTTP応答に連動した可視化** である旨を画面内にも明記しています。
-
----
-
-### 3. 単体テストで機能確認
-
-排他ロジックとFastAPIルーターの基本契約が壊れないことを確かめるため、[test_guard.py](https://github.com/ica28004/zenn-articles/blob/main/samples/gpu-exclusive-guard/test_guard.py) に **11件の `pytest`** を実装しました。
-
-#### `pytest` 11 件で守る範囲
-
-- **排他ユニット（7件）**：取得・解放の状態遷移とカウンター更新、保持中の別スレッド競合（`ResourceBusyError`）、`threading.Barrier(10)` による10並列突入で勝者が厳密に1件だけになること、例外送出時の自動解放、`cleanup_hook` 例外時のロック解放維持、二重解放・旧リースによる誤解放防止、不正モード時の `ValueError`。
-- **FastAPI 統合（4件）**：`GET /`, `/demo`, `/api/status` の正常応答、`TestClient` + 6スレッド並列突入での `200`×1 / `409`×5、擬似例外（`fail=true`）後のロック解放と次リクエスト復帰、ロック中の `/api/reset` 拒否と待機中の初期化。
+`test_guard.py` は排他ユニット **7 件**（状態遷移、競合 `ResourceBusyError`、`threading.Barrier(10)` 10 並列単一勝者、例外解放、`cleanup_hook` 例外時の解放維持、二重・旧リース誤解放防止、不正モード `ValueError`）と FastAPI 統合 **4 件**（`/`・`/demo`・`/api/status` 応答、6 スレッド並列の `200`×1 / `409`×5、`fail=true` 例外後の復帰、ロック中 `/api/reset` 拒否）で構成されます。
 
 ```text
-zenn-articles/samples/gpu-exclusive-guard/test_guard.py::test_acquire_and_release_updates_state_and_counters PASSED [  9%]
-zenn-articles/samples/gpu-exclusive-guard/test_guard.py::test_concurrent_conflict_returns_busy_error PASSED [ 18%]
-zenn-articles/samples/gpu-exclusive-guard/test_guard.py::test_parallel_burst_allows_exactly_one_winner PASSED [ 27%]
-zenn-articles/samples/gpu-exclusive-guard/test_guard.py::test_exception_releases_lock_and_increments_error_counter PASSED [ 36%]
-zenn-articles/samples/gpu-exclusive-guard/test_guard.py::test_cleanup_hook_exception_still_releases_lock PASSED [ 45%]
-zenn-articles/samples/gpu-exclusive-guard/test_guard.py::test_stale_or_double_release_cannot_unlock_other_job PASSED [ 54%]
-zenn-articles/samples/gpu-exclusive-guard/test_guard.py::test_invalid_mode_raises_value_error PASSED [ 63%]
-zenn-articles/samples/gpu-exclusive-guard/test_guard.py::test_api_demo_and_status_endpoints PASSED [ 72%]
-zenn-articles/samples/gpu-exclusive-guard/test_guard.py::test_api_concurrent_requests_return_409 PASSED [ 81%]
-zenn-articles/samples/gpu-exclusive-guard/test_guard.py::test_api_failure_releases_lock_for_next_request PASSED [ 90%]
-zenn-articles/samples/gpu-exclusive-guard/test_guard.py::test_api_reset_blocked_while_locked_and_works_when_idle PASSED [100%]
-======================== 11 passed, 1 warning in 0.78s ========================
+test_guard.py（排他ユニット 7件 + FastAPI 統合 4件）
+======================== 11 passed, 1 warning in 0.80s ========================
 ```
 
-#### `pytest` が画面波形に連動しない理由と切り分け
+`pytest` は `cleanup_hook=lambda: None` と `time.sleep` で論理排他と HTTP 契約のみを検証する責務です。
 
-ここで大事な境界があります。**`pytest` をどれだけ回しても、起動中の `uvicorn` やブラウザ上の `demo.html` の波形・カウンターは一切動きません。**
+### 2-4. 実機 GPU 計測（`measure_real_vram.py`）と実サーバー負荷
 
-- **連動しない理由**：`test_guard.py` の FastAPI テストは `TestClient(create_app(GpuExclusiveGuard(...)))` をテスト関数ごとにインメモリ生成して終了するため、別プロセスで動いている `uvicorn` サーバーとはメモリ空間も `GpuExclusiveGuard` インスタンスも共有しません。
-- **実GPUとの切り分け**：`pytest` では `cleanup_hook=lambda: None` と `time.sleep` を使い、純粋なスレッド排他・例外解放・HTTPステータス契約だけを切り離して高速に検証しています。実際の CUDA メモリ増減は次の第4章で実機計測しました。
-- **複数ワーカーとの切り分け**：今回の `threading.Lock` は **単一プロセス（`uvicorn --workers 1`）** が前提です。複数ワーカーや複数コンテナへ広げる場合は、プロセス間ロック（ファイルロック、Redis 等）へ差し替える必要があります。
+測定環境は `NVIDIA GeForce GTX 1660 Ti`（総 VRAM `6144 MiB`）/ `PyTorch 2.1.2+cu121` です。ここでは実モデルではなく **`torch.empty` による 1024 MiB テンソル確保・明示 `del`・`empty_cache()`** を使い、`measure_real_vram.py` で `nvidia-smi` と `torch.cuda.memory_allocated()` を計測して `real_vram_log.jsonl`（全 9 イベント・ピーク `2381 MiB`）へ記録しました。
 
----
-
-### 4. このマシンでの実測値計測と波形スクショ
-
-`pytest` では測れない **実機GPU上の VRAM 増減と解放時間**、および **実際の `uvicorn` サーバー＋ブラウザ表示（`API CONNECTED`）** を手元マシンで計測しました。
-
-#### ① 実機 GPU（VRAM 6GB）での計測結果
-
-測定環境：`NVIDIA GeForce GTX 1660 Ti`（総 VRAM `6144 MiB`）/ `PyTorch 2.1.2+cu121`。
-`nvidia-smi` による GPU 全体の VRAM 使用量と、`torch.cuda.memory_allocated()` / `memory_reserved()`、および `GpuExclusiveGuard` の解放処理時間を実測した結果は以下のとおりです。
-
-| 計測フェーズ | `nvidia-smi` 使用 / 空き (MiB) | `torch` allocated / reserved (MiB) | ロック / 競合 / 解放所要時間 |
+| フェーズ（全 9 イベント） | `nvidia-smi` 使用/空き (MiB) | `torch_allocated_mib` | 所要時間 / 結果 |
 | :--- | :--- | :--- | :--- |
-| **Phase A：`torch` 未読込（アイドル）** | `1278` / `4689` | 未読込（`sys.modules` 不在） | 保持〜解放：`2.017 ms`（遅延読込なし） |
-| **Phase B：`import torch`＋CUDA 初期化後** | `1343` / `4624` | `0.0` / `0.0` | `import torch`：`5.337 s`（初回コールド実測は `21.36 s`） |
-| **Phase C：`hold("inference")` 中（1024 MiB 確保）** | `2367` / `3600` | `1024.0` / `1024.0` | 競合 `acquire("training")` → `409` 相当を `0.05 ms` で拒否 |
-| **Phase C：正常解放後（`del`＋`empty_cache`）** | `1343` / `4624` | `0.0` / `0.0` | 解放所要時間：`45.083 ms`（`locked=False`） |
-| **Phase D：`hold("training")` 中（1024 MiB 確保）** | `2367` / `3600` | `1024.0` / `1024.0` | 例外送出直前にテンソル参照を解放（`del`） |
-| **Phase D：例外送出後の自動解放** | `1343` / `4624` | `0.0` / `0.0` | 例外解放時間：`45.131 ms`（`locked=False`, `error_released=1`） |
+| `idle_no_torch`（未読込アイドル） | `1293` / `4674` | `null` | `0.0 ms`（ベースライン） |
+| `guard_release_no_torch`（未読込保持〜解放） | `1293` / `4674` | `null` | `2.051 ms`（遅延読込回避） |
+| `cuda_init_baseline`（`import torch`＋初期化） | `1357` / `4610` | `0.0` | `5.1 s`（初回コールド実測 `21.36 s`） |
+| `inference_alloc`（1024 MiB 確保） | `2381` / `3586` | `1024.0` | `2.515 ms` |
+| `conflict_rejected`（同時要求 2 件：`409`） | `2381` / `3586` | `1024.0` | `training` `0.056 ms` / `inference` `0.067 ms` |
+| `inference_released`（正常解放） | `1357` / `4610` | `0.0` | `45.553 ms`（`locked=False`） |
+| `training_alloc`（1024 MiB 確保） | `2381` / `3586` | `1024.0` | `2.622 ms` |
+| `training_error_released`（例外解放：`500`） | `1357` / `4610` | `0.0` | `49.764 ms`（`locked=False`, `error_released=1`） |
 
-#### ② 実サーバー（`uvicorn` + `httpx`）での競合・例外解放ログ
+※ `conflict_rejected` は `training` / `inference` 要求の 2 イベントを 1 行にまとめており計 9 イベントです（`inference_alloc` 時点の `memory_reserved()` も `1024.0 MiB`、解放後は `0.0 MiB`）。
 
-別プロセスで起動した `uvicorn app:app` に対し、`inference`（`800ms`）実行中に5件の競合リクエストを並列送信し、続いて `fail=true` の例外解放と正常復帰を実測したログです。
+別プロセスの `uvicorn app:app` へ `inference`（`800ms` ダミー負荷）実行中に 5 件並列送信し、続けて `fail=true` 例外解放と復帰を `httpx` で実測した結果です（重複する 409 応答 5 件は集約）。
 
 ```text
-[CHECK] GET / -> HTTP 200, bytes=36099
-[BURST #0] /api/jobs/inference -> HTTP 200 elapsed=812.0ms req=live-holder-0 hold_ms=796.0 detail=ok
-[BURST #1] /api/jobs/inference -> HTTP 409 elapsed=0.0ms req=live-contend-1 hold_ms=0 detail=Resource busy: active_mode=inference (run_id=inf-8129c94f) blocks requested_mode=inference.
-[BURST #2] /api/jobs/training -> HTTP 409 elapsed=15.0ms req=live-contend-2 hold_ms=0 detail=Resource busy: active_mode=inference (run_id=inf-8129c94f) blocks requested_mode=training.
-[BURST #3] /api/jobs/inference -> HTTP 409 elapsed=15.0ms req=live-contend-3 hold_ms=0 detail=Resource busy: active_mode=inference (run_id=inf-8129c94f) blocks requested_mode=inference.
-[BURST #4] /api/jobs/training -> HTTP 409 elapsed=15.0ms req=live-contend-4 hold_ms=0 detail=Resource busy: active_mode=inference (run_id=inf-8129c94f) blocks requested_mode=training.
-[BURST #5] /api/jobs/inference -> HTTP 409 elapsed=15.0ms req=live-contend-5 hold_ms=0 detail=Resource busy: active_mode=inference (run_id=inf-8129c94f) blocks requested_mode=inference.
-[FAIL_RELEASE] /api/jobs/training (fail=true) -> HTTP 500 locked=False detail=Simulated job failure for lock-release test
-[RECOVER] /api/jobs/inference -> HTTP 200 run_id=inf-585f12ac hold_ms=171.0ms
+[BURST #0]   POST /api/jobs/inference -> HTTP 200 elapsed=812.0ms hold_ms=796.0
+[BURST #1-5] POST /api/jobs/inference|training (x5) -> HTTP 409 elapsed=0.0〜15.0ms
+[FAIL]       POST /api/jobs/training (fail=true) -> HTTP 500 locked=False
+[RECOVER]    POST /api/jobs/inference -> HTTP 200 hold_ms=171.0ms
 ```
 
-#### ③ `API CONNECTED` 状態の波形スクリーンショット
+---
 
-`uvicorn` へ接続した `demo.html` に対し、`500`（例外解放）→ `200 OK`（推論）→ `TRAINING` ロック保持中に `409 Conflict` を2件発生させた状態で撮影した画面です（`1280x1060` PNG / `146,301 bytes`）。
+## 3. 検証結果を疑似体験する実測ログ再生ビューア（`demo.html`）
+
+合否確認は **`pytest` 11 件**と **`measure_real_vram.py`** が担当し、`demo.html` は `real_vram_log.jsonl` から VRAM 波形とイベントを再現する **体験・再生専用 HTML（API 非連動）** です。`test_guard.py` とも FastAPI の `/api/*` とも通信しないため、HTML ファイルをブラウザで直接開くだけで動作します。
+
+外部 CDN・ビルド不要の単体 HTML とし、疑似実行ボタンや API 切替を省いた **ファイル選択（`<input type="file">`）＋「再生」「停止」ボタンのみの最小構成** に絞りました（ブラウザ仕様上ローカルファイルを自動読込できないためファイル選択欄を残しています）。再生時は上部ステータス＆累計カウンター、HTML5 Canvas の `nvidia_used_mib` 折れ線（待機/解放＝緑、確保中＝オレンジ、`409`＝赤スパイク、`500`＝破線）、下部イベントログが同期更新されます。
+
+`real_vram_log.jsonl` 全 9 イベントを再生（`LOG REPLAY`）した画面です（`1280x1248` PNG / `191,643 bytes`）。
 
 ![動作確認画面](/images/vram-exclusive-guard-demo.png)
 
-右上の `API CONNECTED`、`EXECUTION MODE: TRAINING`、`LOCK STATUS: LOCKED / 409`、累計カウンター（`200 OK: 1` / `409 Conflict: 2` / `例外解放: 1`）、波形モニター上の赤スパイク（`409`）、下部ログの `409`・`200`・`500` の全行が収まっていることを確認しました（モバイル幅 `375x812` のレイアウトも `scrollWidth=360 <= innerWidth=375` で横はみ出しゼロを確認済みです）。
+右上の `LOG REPLAY` バッジ、全 9 イベントのステータス集計（`200 OK: 6`〔待機・初期化・確保・解放の 6 計測ステップ〕 / `409 Conflict: 2` / `例外解放: 1`）、実測 VRAM 折れ線（`1293 → 1357 → 2381 → 1357 → 2381 → 1357 MiB`）・`409` 赤スパイク×2・`500` 破線・最小操作バー・下部ログが見切れなく収まり、モバイル幅 `375x812`（`scrollWidth=375 <= innerWidth=375`）でも横はみ出しゼロを確認済みです。
 
 ---
 
-### 5. 結果を取ってみてのまとめ
+## 4. 検証環境と仕組みの再掲・まとめ
 
-#### 分かったこと
+### 4-1. 検証環境と仕組み（再掲）
 
-- **409 即時拒否の応答性**：実機 VRAM を `1024 MiB` 確保した状態のユニット競合は `0.05 ms`、ライブの FastAPI サーバー越しでも `0.0〜15.0 ms` で `409 Conflict` を返せました。
-- **CUDA コンテキストの固定費と解放時間**：`import torch`＋CUDA 初期化だけで `nvidia-smi` 上の消費が `1278 → 1343 MiB`（`+65 MiB`）増え、1024 MiB 確保後の `del`＋`empty_cache()`＋同期には約 `45 ms`（正常解放 `45.083 ms`、例外解放 `45.131 ms`）かかりました。一方、`torch` 未ロード時は `sys.modules.get("torch")` 参照のおかげで `2.017 ms` で解放が完了し、初回 `import torch`（21.36秒）の踏み抜きも起きません。
-- **例外時にテンソル参照を切る必要性**：`except BaseException` で `guard.hold()` がロックを解放し `empty_cache()` を呼んでも、呼び出し側のローカル変数に CUDA テンソル参照が生き残っていると `nvidia-smi` の使用量は下がりません。ジョブ関数を抜ける（スタックフレームが破棄される）か明示的に `del` したうえで `release()` へ入る構造が重要だと再確認できました。
+| 項目 | 内容 |
+| :--- | :--- |
+| **検証環境** | `NVIDIA GeForce GTX 1660 Ti`（VRAM 6GB / `6144 MiB`）、`PyTorch 2.1.2+cu121`、単一プロセス前提 |
+| **排他ルール** | 先着 1 枠・使用中は `409 Conflict` 即時返却・`except BaseException`＋`finally`＋`run_id` 照合で例外解放 |
+| **初回遅延回避** | `sys.modules.get("torch")` 参照で未読込経路での初回 `import torch`（21.36 秒）を回避 |
+| **役割分担** | 合否確認：`pytest` 11 件＋`measure_real_vram.py` ／ 体験・再生：`demo.html`（API 非連動・JSONL 再生専用） |
 
-#### 残る課題
+### 4-2. 分かったこと・残る課題
 
-- **単一ワーカー前提**：プロセス内 `threading.Lock` のため、複数ワーカー（`--workers 2` 以上）や別プロセスで動く推論/学習にはそのままでは効きません。
-- **実行中ジョブの強制中断・タイムアウト未実装**：長時間固まったジョブを自動タイムアウトで打ち切る仕組みやキャンセルAPIはこの最小サンプルには含めていません。
-- **実モデル推論・ブラウザ手動連続操作の長期耐久は未計測**：今回の実機計測は `torch.empty` による 1024 MiB 単発確保とダミー負荷 API での検証であり、実モデルの断片化やブラウザ手動操作の長時間連続テストは未計測です。
+- **分かったこと**：1024 MiB 確保中の `409` 拒否はユニット `0.056〜0.067 ms`、サーバー越し `0.0〜15.0 ms` で即応答。CUDA 初期化固定費は `+64 MiB`（`1293 → 1357 MiB`）、解放時間は `45.553〜49.764 ms`、`torch` 未読込時は `2.051 ms` で完了。なお例外時の VRAM 回収には、呼び出し側でテンソル参照を破棄（`del` や関数脱出）してから `hold()` を抜ける実装（`measure_real_vram.py` の `finally: del err_buf` 相当）が不可欠。
+- **残る課題**：複数ワーカー・別プロセス構成への非対応、長時間ハングの強制中断・タイムアウト未実装、実モデル推論やブラウザ手動連続操作の長期耐久は未計測。
 
-こうした課題は残るものの、潤沢ではない単一GPU環境で処理のやり直しを減らすという目的に対しては、動いている処理を落とさず最後まで安全に終わらせ、後続は `409 Conflict` で即座に逃がし、例外時もロックだけは残さない仕組みとして機能することを実測で確認できました。
+### 4-3. サンプル構成と `uv` 再現手順
 
----
-
-## 第2部：①をAIでどう対応するのか
-
-### 6. 環境・制作ログの補足
-
-サンプル一式は [samples/gpu-exclusive-guard](https://github.com/ica28004/zenn-articles/tree/main/samples/gpu-exclusive-guard) に置いてあります。
-
-| ファイル | 役割 | リンク |
-| :--- | :--- | :--- |
-| `guard.py` | スレッドセーフな単一スロット排他ロックと状態管理 | [guard.py](https://github.com/ica28004/zenn-articles/blob/main/samples/gpu-exclusive-guard/guard.py) |
-| `app.py` | FastAPI 最小サーバー（`409 Conflict` 応答・状態API・HTML配信） | [app.py](https://github.com/ica28004/zenn-articles/blob/main/samples/gpu-exclusive-guard/app.py) |
-| `demo.html` | 外部CDN・ビルド不要の単体監視UI（2モード切替・波形・ログ保存） | [demo.html](https://github.com/ica28004/zenn-articles/blob/main/samples/gpu-exclusive-guard/demo.html) |
-| `test_guard.py` | 同時実行・二重解放防止・例外時解放・API競合の `pytest` | [test_guard.py](https://github.com/ica28004/zenn-articles/blob/main/samples/gpu-exclusive-guard/test_guard.py) |
-| `README.md` | 単体起動・API一覧・`demo.html` の開き方 | [README.md](https://github.com/ica28004/zenn-articles/blob/main/samples/gpu-exclusive-guard/README.md) |
-| `build_log.md` | 各作業の開始・終了時刻と実測所要時間ログ | [build_log.md](https://github.com/ica28004/zenn-articles/blob/main/samples/gpu-exclusive-guard/build_log.md) |
-
-#### `uv` を使った起動・テスト手順
-
-リポジトリをクローンしたディレクトリで、`uv run` を使えばプロジェクト用の仮想環境を汚さずに単体テストと監視サーバーを試せます。
+サンプル一式（`guard.py` / `app.py` / `demo.html` / `test_guard.py` / `measure_real_vram.py` / `real_vram_log.jsonl` / `README.md` / `build_log.md`）は [samples/gpu-exclusive-guard](https://github.com/ica28004/zenn-articles/tree/main/samples/gpu-exclusive-guard) にあります。`demo.html` の再生確認はブラウザで直接開くだけで試せ、`uvicorn` 起動は `/api/jobs/*` の `409` 応答を HTTP で確認したい場合に使います（`GET /`・`/demo` からも同じ `demo.html` を配信）。
 
 ```bash
 cd samples/gpu-exclusive-guard
-
-# 1. 単体テスト（pytest 11件）の実行
+# 1. 単体テスト（pytest 11件）
 uv run --with fastapi --with httpx --with pytest pytest -v test_guard.py
-
-# 2. FastAPI 監視サーバーの起動（起動後に http://127.0.0.1:8000/ を開く）
+# 2. FastAPI サーバー起動（/api/jobs/* の 409 検証用。/ と /demo で demo.html 配信）
 uv run --with fastapi --with uvicorn uvicorn app:app --host 127.0.0.1 --port 8000
+# 3. 実機 VRAM 計測と real_vram_log.jsonl 生成（CUDA 版 torch 環境向け）
+python measure_real_vram.py
 ```
-
-#### 累計実測時間ログ（`build_log.md` サマリー）
-
-各工程のコマンド実行時刻（ISO 8601 / JST）の実測値です。計画レビューや人間確認の待機を含む区間は推測せず「未計測」としています。
-
-| フェーズ / 作業項目 | 開始時刻 | 終了時刻 | 実測所要時間 |
-| :--- | :--- | :--- | :--- |
-| **STEP 1**：調査・設計〜実装・HTML・検証・ドキュメント（1〜5 小計） | `2026-12-14T23:06:55+09:00` | `2026-12-14T23:22:51+09:00` | **956秒（15分56秒）** |
-| STEP 1（6. Git コミット・push・PR 作成） | `2026-12-14T23:23:33+09:00` | `2026-12-15T00:36:39+09:00` | 未計測（計画レビュー待機区間を含むため） |
-| **STEP 2**：PR #1 マージ・初稿執筆・匿名化検証（2-1〜2-3 合計） | `2026-12-15T00:39:20+09:00` | `2026-12-15T00:40:17+09:00` | **57秒** |
-| **STEP 3**：初回画像撮影・公開反映・push（3-1〜3-3 合計） | `2026-12-15T00:45:49+09:00` | `2026-12-15T00:48:15+09:00` | **115秒（1分55秒）** |
-| STEP 4（4-1. 実機 GPU/VRAM 計測） | `2026-12-15T01:25:56+09:00` | `2026-12-15T01:27:49+09:00` | 113秒（1分53秒） |
-| STEP 4（4-2. API 接続状態の波形スクショ再撮影・目視確認） | `2026-12-15T01:27:49+09:00` | `2026-12-15T01:28:38+09:00` | 49秒 |
-| STEP 4（4-3. 記事 7 章構成リライト） | `2026-12-15T01:28:38+09:00` | `2026-12-15T01:29:30+09:00` | 52秒 |
-| STEP 4（4-4. `pytest` 再実行・`build_log` 追記・匿名化チェック） | `2026-12-15T01:29:30+09:00` | `2026-12-15T01:29:42+09:00` | 12秒 |
-| **STEP 4 小計（4-1〜4-4）** | **`2026-12-15T01:25:56+09:00`** | **`2026-12-15T01:29:42+09:00`** | **226秒（3分46秒）** |
-| **累計実測作業時間（STEP 1 コミット前 + STEP 2 + STEP 3 + STEP 4）** | — | — | **1354秒（22分34秒）** |
 
 ---
 
-### 7. Gemini の NEON オーケストレーションの力量
+## 5. AI 活用の四苦八苦メモ
 
-今回のサンプル切り出し・検証・記事化は、設計判断を行う計画フェーズと実装・検証を行う実行フェーズを分ける **`Orchestrator Gemini 4 Neon (High)`** を使って進めました。
+計画と実装・検証を分けながら AI と進めましたが、**最初に目的を明確に言語化しないと出力が大きくぶれる** ことを痛感しました。
 
-#### AI 側で自走・協働できた範囲（事実ベース）
+### 5-1. 実データデバッグ用 HTML のつもりが「エミュレーター」になった話
 
-- 既存コードの排他思想（単一スロット・`409 Conflict`・例外解放）を読み取り、外部依存なしの `guard.py`・FastAPI サーバー `app.py`・単体HTML `demo.html` へ切り出す実装。
-- `pytest` 11件の作成と実行、ライブ `uvicorn` サーバーへの並列負荷テスト、およびその途中で露見した **初回 `import torch`（21.36秒）遅延の特定と `sys.modules.get("torch")` 参照への修正**。
-- 実機 GPU での `nvidia-smi` / `torch.cuda.memory_allocated()` 計測スクリプト作成・実行、Headless Edge での PC（1280px）/ モバイル（375px）画面検証と横はみ出し修正、NG語・文字コード検査。
-- 役割分担：切り出し実装・`pytest` 検証は AI と協働、排他仕様の境界条件・匿名化チェック・最終レビューは人間が担当しました。
+一番四苦八苦したのは `demo.html` です。本当は **手元の実データ（VRAM 増減やロック遷移）を画面上でデバッグできる HTML** を作るつもりでしたが、その狙いを最初に明確な言葉で伝えきれなかった結果、疑似ボタンや API 切替でダミー挙動を動かす **エミュレーター** として仕上がってしまいました。
 
-#### 方向性がズレたため人間が調整した点
+「テストの代わりなのか、実測確認の画面なのか」が曖昧なまま機能が増えたため軌道修正し、**合否確認は `pytest` 11 件と `measure_real_vram.py` に任せ、`demo.html` は実測 JSONL ログの再生ビューアへ割り切る** ことで最小構成（ファイル選択＋再生/停止のみ）へ落ち着けました。「何をするか」だけでなく「何をしないか」を最初に言語化しておく大切さを実感した実例です。
 
-一方で、オーケストレーション任せのままにすると記事や検証の焦点がぼやける場面もあり、次の3点は人間側から軌道修正しています。
+### 5-2. 協働できた点と人間側の調整
 
-1. **疑似待機（`time.sleep`）の検証だけでなく、実機 VRAM 計測を追加した点**：当初はダミー負荷と `200` / `409` のHTTPステータス検証だけで完結する流れになっていたため、実際に `nvidia-smi` と `torch.cuda.memory_allocated()` で「本当に確保・解放されているか」「解放に何ミリ秒かかるか」をこのマシンで測らせました。
-2. **読者が追える開発順の構成へ組み替えた点**：初期の下書きは実測ログやオーケストレーションの話題が前後していたため、「排他ロジック作成 → 単独画面作成 → 単体テスト → 実機計測とスクショ → まとめ → 環境・制作ログ補足 → Gemini NEON オーケストレーション評価」という読者が手を動かしながら追える 7 章構成へ並べ替えました。
-3. **公開前に `published: false` へ戻して、手元で `uv` 環境と挙動を確かめた点**：画像未配置の指摘後に一旦公開状態へ進みかけたのを `published: false` へ戻し、人間側でも `uv` 環境での再現手順や画面・計測値の妥当性を確かめてから公開判断する形に切り替えました。
+- **AI で自走・協働できた範囲**：`guard.py` / `app.py` / `demo.html` の切り出し実装、`pytest` 11 件と実サーバー負荷検証、初回 `import torch`（21.36 秒）遅延の特定と `sys.modules.get("torch")` 修正、実機計測スクリプト作成、ヘッドレスブラウザでの PC（1280px）/ モバイル（375px）画面確認と匿名化・文字コード検査。
+- **人間側で調整した点**：① `demo.html` を再生ビューアへ割り切った点、② 疑似待機だけでなく実機 VRAM 計測を追加した点、③ 背景から追える構成へ組み替えた点、④ 公開前に `published: false` へ戻し手元で `uv` 再現と実測値を確かめた点。
 
-- 実測所要時間（`build_log.md` 累計）：実測作業累計 `1354秒（22分34秒）`（内訳：STEP 1 コミット前 `956秒` / STEP 2 `57秒` / STEP 3 `115秒` / STEP 4 `226秒`。PR作成・待機区間は未計測）
+### 5-3. 制作時間サマリー（`build_log.md` 実測値）
+
+以下は **コマンド実行区間のみを合算した実測時間** です。人間の設計検討・方針見直し・PR／記事レビュー待機時間は未計測のため含んでいません（「30 分で全工程が終わった」わけではなく、試行錯誤の検討時間は別途かかっています）。
+
+| フェーズ | 主な作業 | 実測所要時間 |
+| :--- | :--- | :--- |
+| **STEP 1**（コミット前） | 調査・設計〜実装・HTML・検証・文書（1〜5 小計） | **956秒（15分56秒）** |
+| **STEP 2** | PR #1 マージ・初稿執筆・匿名化検証 | **57秒** |
+| **STEP 3** | 初回画像撮影・公開反映・push | **115秒（1分55秒）** |
+| **STEP 4** | 実機 GPU/VRAM 計測・スクショ再撮影・リライト | **226秒（3分46秒）** |
+| **STEP 5** | JSONL 出力・`demo.html` LOG REPLAY 実装・再検証 | **343秒（5分43秒）** |
+| **STEP 6** | `demo.html` 再生専用へ最小化・記事調整・再検証 | **107秒（1分47秒）** |
+| **累計実測作業時間** | **STEP 1 コミット前 + STEP 2〜STEP 6** | **1804秒（30分04秒）** |

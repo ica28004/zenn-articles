@@ -1,4 +1,13 @@
-"""Generic single-slot GPU/VRAM exclusive lock and state manager."""
+"""Generic single-slot GPU/VRAM exclusive lock and state manager.
+
+記事との対応（vram_exclusive_guard.md）:
+- 2-1 排他フローと実装ポイント:
+  - Python 標準ライブラリのみで先着 1 枠・競合時即 409（Fail-Fast）を実装
+  - 単一プロセス前提（threading.Lock）。別プロセス／複数ワーカーは対象外
+  - run_id 照合と finally 解放で誤解放・デッドロックを防止
+- 2-2 初回 import torch（21.36 秒）の回避:
+  - default_cleanup_vram() で sys.modules.get("torch") を参照し未読込時の遅延を回避
+"""
 
 from __future__ import annotations
 
@@ -14,6 +23,7 @@ import time
 from typing import Any, Literal
 import uuid
 
+# 記事 2-1: 許可する排他モード（これ以外は ValueError で弾く）
 ALLOWED_MODES: tuple[str, ...] = ("inference", "training", "swap")
 Outcome = Literal["ok", "conflict", "error_released"]
 
@@ -22,6 +32,10 @@ def _now_iso_ms() -> str:
     return datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
+# 記事 2-2: 遅延 import torch（手元実測で初回コールド 21.36 秒）を踏まないよう、
+# すでにプロセスへ読み込み済みのときだけ torch.cuda.empty_cache() を呼ぶ。
+# ※ 記事 2-1 / 4-2 の通り、呼び出し側に CUDA テンソル参照が残ったままだと VRAM は下がらないため、
+#   実モデルやテンソルは呼び出し側で参照破棄（del や関数脱出）してから解放へ入る必要がある。
 def default_cleanup_vram() -> None:
     """Trigger Python GC and release CUDA cache if PyTorch is already loaded."""
     gc.collect()
@@ -124,8 +138,10 @@ class GpuExclusiveGuard:
         req_id = request_id or f"req-{uuid.uuid4().hex[:8]}"
         now_iso = _now_iso_ms()
 
+        # 記事 2-1: 空き確認と Lease 確保を同一 Lock 内に閉じ込め、同時突入でも勝者を 1 件に限定
         with self._lock:
             if self._active_lease is not None:
+                # 記事 1 / 2-1: 使用中はキュー待機せず即座に ResourceBusyError（HTTP 409）を送出
                 active = self._active_lease
                 self._counters["conflict"] += 1
                 detail = (
@@ -171,6 +187,7 @@ class GpuExclusiveGuard:
     ) -> EventRecord | None:
         """Release the slot only if the given lease still owns it, then run cleanup."""
         with self._lock:
+            # 記事 2-1: run_id が一致しない古いリースや二重解放は無視し、別ジョブのロックを壊さない
             if self._active_lease is None or self._active_lease.run_id != lease.run_id:
                 return None
 
@@ -180,6 +197,7 @@ class GpuExclusiveGuard:
             except Exception as exc:
                 cleanup_error = f"{type(exc).__name__}: {exc}"
             finally:
+                # 記事 2-1: cleanup_hook が失敗しても必ずスロットを解放しデッドロックを防ぐ
                 self._active_lease = None
                 self._counters["cleanup_calls"] += 1
                 hold_ms = round((time.monotonic() - lease.started_monotonic) * 1000.0, 2)
@@ -210,6 +228,7 @@ class GpuExclusiveGuard:
                 self._events.append(record)
             return record
 
+    # 記事 2-1: 通常終了・例外送出（BaseException 含む）のいずれでも必ず release() を呼ぶ
     @contextmanager
     def hold(self, mode: str, *, request_id: str | None = None) -> Iterator[Lease]:
         """Context manager guaranteeing slot release even on exceptions."""

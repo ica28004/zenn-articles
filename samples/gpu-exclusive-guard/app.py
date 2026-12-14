@@ -1,4 +1,14 @@
-"""Minimal FastAPI sample demonstrating GPU/VRAM exclusive guard with 409 Conflict."""
+"""Minimal FastAPI sample demonstrating GPU/VRAM exclusive guard with 409 Conflict.
+
+記事との対応（vram_exclusive_guard.md）:
+- 2-1 排他フローと実装ポイント:
+  - time.sleep() のダミー負荷で並列リクエストを到達させるため同期 def エンドポイントを採用
+  - 競合時は ResourceBusyError を捕捉して即座に HTTP 409 Conflict（active_mode / active_run_id 付き）を返却
+  - 例外時は guard.hold() でロック解放されたことを snapshot() で確認しつつ HTTP 500 を返却
+- 3 / 4-3 配信と検証用途の分離:
+  - GET / と GET /demo は再生専用ビューア demo.html を配信（demo.html 自体は API 非連動）
+  - /api/jobs/* は HTTP 経由で 409 競合・例外解放を試すためのエンドポイント
+"""
 
 from __future__ import annotations
 
@@ -38,6 +48,7 @@ def create_app(guard: GpuExclusiveGuard | None = None) -> FastAPI:
     api = FastAPI(title="GPU Exclusive Guard Sample", version="1.0.0")
     demo_path = _HERE / "demo.html"
 
+    # 記事 2-1 / 4-3: GET / と GET /demo の両方で実測ログ再生専用ビューア demo.html を配信（不在時は 404）
     def _serve_demo() -> HTMLResponse:
         if not demo_path.is_file():
             return HTMLResponse(
@@ -46,6 +57,7 @@ def create_app(guard: GpuExclusiveGuard | None = None) -> FastAPI:
             )
         return HTMLResponse(content=demo_path.read_text(encoding="utf-8"))
 
+    # 記事 2-1: 排他ロック取得 → ダミー負荷実行 → 正常(200) / 競合(409) / 例外解放(500) の分岐
     def _run_exclusive_job(mode: str, default_duration_ms: int, req: JobRequest | None) -> JSONResponse:
         payload = req or JobRequest()
         duration_ms = payload.duration_ms if payload.duration_ms is not None else default_duration_ms
@@ -108,6 +120,7 @@ def create_app(guard: GpuExclusiveGuard | None = None) -> FastAPI:
     def get_status() -> dict[str, Any]:
         return active_guard.snapshot()
 
+    # 記事 2-1: async def だと time.sleep() でイベントループが止まり 409 が再現しないため同期 def にする
     @api.post("/api/jobs/inference")
     def post_inference_job(req: JobRequest | None = Body(default=None)) -> JSONResponse:
         return _run_exclusive_job("inference", 800, req)
@@ -116,6 +129,7 @@ def create_app(guard: GpuExclusiveGuard | None = None) -> FastAPI:
     def post_training_job(req: JobRequest | None = Body(default=None)) -> JSONResponse:
         return _run_exclusive_job("training", 1600, req)
 
+    # 記事 2-3: ロック中は 409 で拒否し、待機中（idle）のみカウンターと履歴を初期化
     @api.post("/api/reset")
     def post_reset() -> JSONResponse:
         try:

@@ -1,33 +1,38 @@
 <!DOCTYPE html>
+<!--
+  記事との対応（vram_exclusive_guard.md 第 3 章・第 5-1 節）:
+  - 合否確認は pytest（test_guard.py 11 件）と measure_real_vram.py が担当
+  - 本ファイルは real_vram_log.jsonl（全 9 イベント）を読み込み、VRAM 波形とイベントを
+    時系列再現する「体験・再生専用ビューア」（外部 CDN・ビルド不要、FastAPI /api/* とは非連動）
+  - 疑似実行ボタンや API 切替を排し、ファイル選択＋「再生」「停止」のみの最小構成
+-->
 <html lang="ja">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>GPU Exclusive Guard — 409 Conflict Monitor</title>
+  <title>GPU Exclusive Guard — JSONL Replay Viewer</title>
   <style>
     :root {
       --surface-000: #1b1e22;
       --surface-100: #23272c;
       --surface-200: #14171a;
-      --surface-300: #0f1113;
       --ink: #e9e6e1;
       --ink-muted: #a3a8ad;
       --line-subtle: #30353b;
-      --line-strong: #70777e;
       --accent: #ffa05a;
       --accent-soft: #4a2f1c;
       --on-accent: #ffd9bd;
-      --highlight: #f28a3a;
       --danger: #e8705d;
       --danger-soft: #45211d;
       --success: #6fcf9c;
       --success-soft: #1a3829;
+      --replay: #63c5da;
+      --replay-ink: #bfe8f2;
       --space-1: 4px;
       --space-2: 8px;
       --space-3: 12px;
       --space-4: 16px;
       --space-5: 24px;
-      --space-6: 32px;
       --radius-sm: 8px;
       --radius-md: 12px;
       --radius-lg: 20px;
@@ -122,12 +127,17 @@
       width: 8px;
       height: 8px;
       border-radius: 50%;
-      background: var(--success);
+      background: var(--accent);
       flex-shrink: 0;
     }
 
-    .conn-badge.sim .conn-dot {
-      background: var(--accent);
+    .conn-badge.replay {
+      border: 1px solid rgba(99, 197, 218, 0.45);
+      color: var(--replay-ink);
+    }
+
+    .conn-badge.replay .conn-dot {
+      background: var(--replay);
     }
 
     .status-grid {
@@ -285,7 +295,7 @@
     canvas#waveCanvas {
       display: block;
       width: 100%;
-      height: 180px;
+      height: 220px;
       border-radius: var(--radius-sm);
     }
 
@@ -295,21 +305,39 @@
       color: var(--ink-muted);
     }
 
-    .controls-wrap {
+    .replay-bar {
       margin-top: var(--space-4);
-      display: flex;
-      flex-direction: column;
-      gap: var(--space-3);
-    }
-
-    .btn-row {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       gap: var(--space-3);
+      padding: var(--space-3);
+      background: var(--surface-200);
+      box-shadow: var(--inset);
+      border-radius: var(--radius-md);
+      min-width: 0;
     }
 
-    button, select {
+    .replay-label {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      color: var(--replay);
+      white-space: nowrap;
+    }
+
+    .file-input {
+      max-width: 100%;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink-muted);
+      background: var(--surface-100);
+      border-radius: var(--radius-sm);
+      padding: 6px 10px;
+      border: 1px solid var(--line-subtle);
+    }
+
+    button {
       font-family: var(--font-sans);
       font-size: 13px;
       font-weight: 600;
@@ -319,23 +347,23 @@
       transition: transform 120ms ease, background-color 150ms ease, box-shadow 150ms ease;
     }
 
-    button:focus-visible, select:focus-visible {
+    button:focus-visible, .file-input:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
     }
 
     .btn {
-      padding: 10px 16px;
+      padding: 9px 16px;
       background: var(--surface-100);
       color: var(--ink);
       box-shadow: var(--raised-sm);
     }
 
-    .btn:hover {
+    .btn:hover:not(:disabled) {
       background: #2a2f36;
     }
 
-    .btn:active {
+    .btn:active:not(:disabled) {
       box-shadow: var(--inset);
       transform: translateY(1px);
     }
@@ -346,46 +374,20 @@
       border: 1px solid rgba(242, 138, 58, 0.45);
     }
 
-    .btn-primary:hover {
+    .btn-primary:hover:not(:disabled) {
       background: #5b3922;
     }
 
-    .btn-danger {
-      background: var(--danger-soft);
-      color: #ffd5ce;
-      border: 1px solid rgba(232, 112, 93, 0.45);
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
     }
 
-    .btn-danger:hover {
-      background: #582a25;
-    }
-
-    .btn-subtle {
-      padding: 8px 12px;
-      font-size: 12px;
-      color: var(--ink-muted);
-      background: var(--surface-200);
-      box-shadow: var(--inset);
-    }
-
-    .btn-subtle:hover {
-      color: var(--ink);
-    }
-
-    .export-group {
-      display: inline-flex;
-      align-items: center;
-      gap: var(--space-2);
-      flex-wrap: wrap;
-    }
-
-    .select-format {
-      padding: 9px 12px;
-      background: var(--surface-200);
-      color: var(--ink);
-      box-shadow: var(--inset);
+    .replay-status {
       font-family: var(--font-mono);
       font-size: 12px;
+      color: var(--ink-muted);
+      margin-left: auto;
     }
 
     .log-window {
@@ -394,7 +396,7 @@
       background: var(--surface-200);
       box-shadow: var(--inset);
       border-radius: var(--radius-md);
-      max-height: 300px;
+      max-height: 440px;
       overflow: auto;
       padding: var(--space-2);
     }
@@ -409,7 +411,7 @@
 
     .log-table th, .log-table td {
       text-align: left;
-      padding: 8px 10px;
+      padding: 6px 8px;
       border-bottom: 1px solid var(--line-subtle);
       vertical-align: middle;
     }
@@ -488,17 +490,13 @@
         font-size: 18px;
       }
 
-      .btn {
-        width: 100%;
-        justify-content: center;
-      }
-
-      .export-group {
-        width: 100%;
-      }
-
-      .export-group .btn {
+      .replay-bar .btn {
         flex: 1;
+      }
+
+      .replay-status {
+        margin-left: 0;
+        width: 100%;
       }
 
       canvas#waveCanvas {
@@ -509,16 +507,16 @@
 </head>
 <body>
   <main class="shell">
-    <!-- 上部：状態・実行ID・累計カウンター -->
+    <!-- 上部：状態・フェーズ・累計カウンター -->
     <section class="panel" aria-label="排他状態サマリー">
       <div class="header-row">
         <div class="title-group">
-          <p class="kicker">// SINGLE-SLOT. VRAM. CONFLICT_GUARD.</p>
+          <p class="kicker">// SINGLE-SLOT. VRAM. JSONL_REPLAY.</p>
           <h1 class="app-title">GPU EXCLUSIVE GUARD</h1>
         </div>
         <div id="connBadge" class="conn-badge">
           <span class="conn-dot" aria-hidden="true"></span>
-          <span id="connText">CONNECTING...</span>
+          <span id="connText">WAITING JSONL</span>
         </div>
       </div>
 
@@ -534,11 +532,11 @@
           </div>
         </div>
         <div class="stat-card">
-          <div class="stat-label">ACTIVE RUN ID</div>
+          <div class="stat-label">ACTIVE PHASE</div>
           <div id="activeRunId" class="stat-value">-</div>
         </div>
         <div class="stat-card">
-          <div class="stat-label">HOLD ELAPSED</div>
+          <div class="stat-label">STEP ELAPSED</div>
           <div id="holdElapsed" class="stat-value">0 ms</div>
         </div>
       </div>
@@ -559,64 +557,53 @@
       </div>
     </section>
 
-    <!-- 中央：HTML5 Canvas リアルタイム波形風モニター + 操作ボタン -->
-    <section class="panel" aria-label="リアルタイム状態モニター">
+    <!-- 中央：実測 JSONL 再生キャンバス + ファイル選択・再生・停止 -->
+    <section class="panel" aria-label="実測VRAMログ再生モニター">
       <div class="section-head">
-        <h2 class="section-title">[ STATE WAVEFORM MONITOR ]</h2>
+        <h2 class="section-title">[ REAL VRAM LOG REPLAY ]</h2>
         <div class="legend">
-          <span class="legend-item"><span class="swatch" style="background:#6fcf9c"></span>待機 (Idle)</span>
-          <span class="legend-item"><span class="swatch" style="background:#ffa05a"></span>推論 (Inference)</span>
-          <span class="legend-item"><span class="swatch" style="background:#f28a3a"></span>学習 (Training)</span>
+          <span class="legend-item"><span class="swatch" style="background:#6fcf9c"></span>待機 / 解放</span>
+          <span class="legend-item"><span class="swatch" style="background:#ffa05a"></span>確保中 (Inference)</span>
+          <span class="legend-item"><span class="swatch" style="background:#f28a3a"></span>確保中 (Training)</span>
           <span class="legend-item"><span class="swatch" style="background:#e8705d"></span>409 Conflict スパイク</span>
         </div>
       </div>
 
       <div class="canvas-frame">
-        <canvas id="waveCanvas" aria-label="ロック状態連動のリアルタイム波形"></canvas>
+        <canvas id="waveCanvas" aria-label="実測JSONLログの時系列VRAM波形"></canvas>
       </div>
-      <p class="canvas-note">※ 実GPU計測値ではなく、排他ロック状態およびHTTP応答（200 / 409 / 例外解放）に連動した状態可視化です。</p>
+      <p id="canvasNote" class="canvas-note">※ measure_real_vram.py が出力した実測 JSONL ログ（nvidia-smi / torch.cuda）を読み込んで時系列再生するビューアです。</p>
 
-      <div class="controls-wrap">
-        <div class="btn-row">
-          <button id="btnInfer" class="btn btn-primary" type="button">推論開始</button>
-          <button id="btnTrain" class="btn btn-primary" type="button">学習開始</button>
-          <button id="btnBurst" class="btn btn-danger" type="button">連打テスト（競合再現）</button>
-          <div class="export-group">
-            <select id="exportFormat" class="select-format" aria-label="証跡ログ保存形式">
-              <option value="json">JSON</option>
-              <option value="txt">TXT</option>
-            </select>
-            <button id="btnExport" class="btn" type="button">証跡ログ保存</button>
-          </div>
-        </div>
-        <div class="btn-row">
-          <button id="btnFailTest" class="btn-subtle" type="button">例外解放テスト (fail=true)</button>
-          <button id="btnReset" class="btn-subtle" type="button">カウンター初期化</button>
-        </div>
+      <div class="replay-bar" aria-label="JSONLログ再生操作">
+        <span class="replay-label">LOG REPLAY</span>
+        <input id="jsonlFileInput" class="file-input" type="file" accept=".jsonl,.json,.txt" aria-label="実測JSONLログを選択">
+        <button id="btnReplayPlay" class="btn btn-primary" type="button" disabled>再生</button>
+        <button id="btnReplayStop" class="btn" type="button" disabled>停止</button>
+        <span id="replayStatus" class="replay-status">real_vram_log.jsonl を選択してください</span>
       </div>
     </section>
 
-    <!-- 下部：スクロールログ -->
-    <section class="panel" aria-label="HTTP応答とロック操作ログ">
+    <!-- 下部：イベントログ -->
+    <section class="panel" aria-label="実測イベントログ一覧">
       <div class="section-head">
-        <h2 class="section-title">[ CONSOLE LOGS (NEWEST FIRST) ]</h2>
+        <h2 class="section-title">[ REPLAY EVENT LOGS (NEWEST FIRST) ]</h2>
         <span id="logCount" class="section-title">0 EVENTS</span>
       </div>
       <div class="log-window">
         <table class="log-table">
           <thead>
             <tr>
-              <th>TIMESTAMP (ms)</th>
+              <th>ELAPSED (+ms)</th>
               <th>STATUS</th>
-              <th>MODE</th>
-              <th>HOLD (ms)</th>
-              <th>REQUEST ID</th>
+              <th>PHASE</th>
+              <th>STEP (ms)</th>
+              <th>VRAM (USED/FREE)</th>
               <th>DETAIL</th>
             </tr>
           </thead>
           <tbody id="logBody">
             <tr>
-              <td colspan="6" class="log-empty">操作ボタンを押すと、ここにリアルタイムの応答ログが記録されます。</td>
+              <td colspan="6" class="log-empty">real_vram_log.jsonl を選択すると、実測イベントが新しい順に再生表示されます。</td>
             </tr>
           </tbody>
         </table>
@@ -640,95 +627,87 @@
         cntConflict: document.getElementById("cntConflict"),
         cntError: document.getElementById("cntError"),
         waveCanvas: document.getElementById("waveCanvas"),
-        btnInfer: document.getElementById("btnInfer"),
-        btnTrain: document.getElementById("btnTrain"),
-        btnBurst: document.getElementById("btnBurst"),
-        btnExport: document.getElementById("btnExport"),
-        exportFormat: document.getElementById("exportFormat"),
-        btnFailTest: document.getElementById("btnFailTest"),
-        btnReset: document.getElementById("btnReset"),
+        canvasNote: document.getElementById("canvasNote"),
+        jsonlFileInput: document.getElementById("jsonlFileInput"),
+        btnReplayPlay: document.getElementById("btnReplayPlay"),
+        btnReplayStop: document.getElementById("btnReplayStop"),
+        replayStatus: document.getElementById("replayStatus"),
         logBody: document.getElementById("logBody"),
         logCount: document.getElementById("logCount")
       };
 
       const state = {
-        standalone: window.location.protocol === "file:",
         locked: false,
         mode: "idle",
-        activeRunId: null,
-        activeHoldMs: 0,
+        activePhase: null,
+        stepElapsedMs: 0,
         counters: { ok: 0, conflict: 0, error_released: 0 },
         logs: [],
-        seenEventKeys: new Set(),
-        conflictFlashUntil: 0,
-        lastSpikeKind: "409",
-        spikeIntensity: 0
+        lastSpikeKind: null
       };
 
-      // インメモリ疑似ガード（file:// 単体閲覧または API 未接続時のフォールバック）
-      const sim = {
-        activeLease: null,
-        timerId: null
+      const replay = {
+        playing: false,
+        events: [],
+        cursor: 0,
+        timerId: null,
+        fileName: ""
       };
 
-      function nowIsoMs() {
-        const d = new Date();
-        const pad = (n, len = 2) => String(n).padStart(len, "0");
-        return (
-          d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) +
-          "T" + pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()) +
-          "." + pad(d.getMilliseconds(), 3)
-        );
+      function escapeHtml(text) {
+        return String(text)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
       }
 
-      function shortId(prefix) {
-        return prefix + "-" + Math.random().toString(16).slice(2, 10);
+      function parseJsonlEvents(text) {
+        const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+        const parsed = [];
+        for (const line of lines) {
+          const obj = JSON.parse(line);
+          if (
+            typeof obj.t_ms !== "number" ||
+            typeof obj.phase !== "string" ||
+            typeof obj.status !== "number" ||
+            typeof obj.nvidia_used_mib !== "number" ||
+            typeof obj.nvidia_free_mib !== "number" ||
+            typeof obj.elapsed_ms !== "number" ||
+            typeof obj.note !== "string"
+          ) {
+            throw new Error("JSONL schema mismatch");
+          }
+          parsed.push(obj);
+        }
+        if (parsed.length === 0) {
+          throw new Error("Empty JSONL file");
+        }
+        return parsed;
       }
 
-      function setConnectionMode(isStandalone) {
-        state.standalone = isStandalone;
-        if (isStandalone) {
-          el.connBadge.classList.add("sim");
-          el.connText.textContent = "STANDALONE SIM";
-        } else {
-          el.connBadge.classList.remove("sim");
-          el.connText.textContent = "API CONNECTED";
-        }
-      }
-
-      function appendLogEntry(entry) {
-        const key = `${entry.timestamp}|${entry.request_id}|${entry.status_code}`;
-        if (state.seenEventKeys.has(key)) return;
-        state.seenEventKeys.add(key);
-
-        state.logs.unshift(entry);
-        if (state.logs.length > 200) {
-          state.logs.length = 200;
-        }
-        if (entry.status_code === 409) {
-          triggerSpike("409");
-        } else if (entry.status_code === 500) {
-          triggerSpike("500");
-        }
-        renderLogs();
+      function inferReplayMode(phase) {
+        const p = String(phase || "").toLowerCase();
+        if (p.includes("training")) return "training";
+        if (p.includes("inference")) return "inference";
+        return "idle";
       }
 
       function renderStatus() {
         el.execMode.textContent = (state.mode || "idle").toUpperCase();
-        el.activeRunId.textContent = state.activeRunId || "-";
-        el.holdElapsed.textContent = `${Math.round(state.activeHoldMs || 0)} ms`;
+        el.activeRunId.textContent = state.activePhase || "-";
+        el.holdElapsed.textContent = `${Math.round(state.stepElapsedMs || 0)} ms`;
         el.cntOk.textContent = String(state.counters.ok || 0);
         el.cntConflict.textContent = String(state.counters.conflict || 0);
         el.cntError.textContent = String(state.counters.error_released || 0);
 
-        const now = performance.now();
-        const isFlashing = now < state.conflictFlashUntil;
-        el.lockCard.classList.toggle("conflict-flash", isFlashing && state.lastSpikeKind === "409");
+        const isConflict = state.lastSpikeKind === "409";
+        el.lockCard.classList.toggle("conflict-flash", isConflict);
 
-        if (isFlashing && state.lastSpikeKind === "409") {
+        if (isConflict) {
           el.lockBadge.className = "badge badge-conflict";
           el.lockBadge.textContent = state.locked ? "LOCKED / 409" : "409 CONFLICT";
-        } else if (isFlashing && state.lastSpikeKind === "500") {
+        } else if (state.lastSpikeKind === "500") {
           el.lockBadge.className = "badge badge-locked";
           el.lockBadge.textContent = "500 RELEASED";
         } else if (state.locked) {
@@ -740,341 +719,31 @@
         }
       }
 
-      function escapeHtml(text) {
-        return String(text)
-          .replace(/&/g, "&amp;")
-          .replace(/</g, "&lt;")
-          .replace(/>/g, "&gt;")
-          .replace(/"/g, "&quot;");
-      }
-
       function renderLogs() {
         el.logCount.textContent = `${state.logs.length} EVENTS`;
         if (state.logs.length === 0) {
-          el.logBody.innerHTML = '<tr><td colspan="6" class="log-empty">操作ボタンを押すと、ここにリアルタイムの応答ログが記録されます。</td></tr>';
+          el.logBody.innerHTML = '<tr><td colspan="6" class="log-empty">real_vram_log.jsonl を選択すると、実測イベントが新しい順に再生表示されます。</td></tr>';
           return;
         }
-        el.logBody.innerHTML = state.logs.slice(0, 80).map((ev) => {
+        el.logBody.innerHTML = state.logs.map((ev) => {
           const code = Number(ev.status_code) || 200;
           const pillClass = code === 200 ? "pill-200" : (code === 409 ? "pill-409" : "pill-500");
-          const holdText = ev.hold_ms > 0 ? `${Number(ev.hold_ms).toFixed(1)}` : "0.0";
           return (
             `<tr>` +
               `<td>${escapeHtml(ev.timestamp)}</td>` +
               `<td><span class="status-pill ${pillClass}">${code}</span></td>` +
               `<td>${escapeHtml(ev.mode)}</td>` +
-              `<td>${holdText}</td>` +
-              `<td>${escapeHtml(ev.request_id)}</td>` +
+              `<td>${Number(ev.hold_ms).toFixed(1)}</td>` +
+              `<td>${escapeHtml(ev.vram_pair)}</td>` +
               `<td>${escapeHtml(ev.detail)}</td>` +
             `</tr>`
           );
         }).join("");
       }
 
-      function applySnapshot(snap) {
-        state.locked = Boolean(snap.locked);
-        state.mode = snap.mode || "idle";
-        state.activeRunId = snap.active_run_id || null;
-        state.activeHoldMs = Number(snap.active_hold_ms || 0);
-        if (snap.counters) {
-          state.counters = {
-            ok: Number(snap.counters.ok || 0),
-            conflict: Number(snap.counters.conflict || 0),
-            error_released: Number(snap.counters.error_released || 0)
-          };
-        }
-        if (Array.isArray(snap.recent_events)) {
-          const ordered = [...snap.recent_events].reverse();
-          for (const ev of ordered) {
-            appendLogEntry(ev);
-          }
-        }
-        renderStatus();
-      }
-
-      async function pollStatus() {
-        if (state.standalone) {
-          if (sim.activeLease) {
-            state.activeHoldMs = performance.now() - sim.activeLease.startedPerf;
-          } else {
-            state.activeHoldMs = 0;
-          }
-          renderStatus();
-          return;
-        }
-        try {
-          const res = await fetch("/api/status", { cache: "no-store" });
-          if (!res.ok) throw new Error("status HTTP " + res.status);
-          const snap = await res.json();
-          setConnectionMode(false);
-          applySnapshot(snap);
-        } catch (_err) {
-          setConnectionMode(true);
-          renderStatus();
-        }
-      }
-
-      function runSimulatedJob(mode, durationMs, fail, reqId) {
-        return new Promise((resolve) => {
-          if (sim.activeLease) {
-            state.counters.conflict += 1;
-            const entry = {
-              timestamp: nowIsoMs(),
-              request_id: reqId,
-              run_id: sim.activeLease.runId,
-              mode,
-              status_code: 409,
-              outcome: "conflict",
-              hold_ms: 0,
-              detail: `Resource busy: active_mode=${sim.activeLease.mode} (${sim.activeLease.runId}) blocks ${mode}.`
-            };
-            appendLogEntry(entry);
-            renderStatus();
-            resolve({ status: 409, body: entry });
-            return;
-          }
-
-          const runId = shortId(mode.slice(0, 3));
-          sim.activeLease = {
-            runId,
-            mode,
-            requestId: reqId,
-            startedPerf: performance.now()
-          };
-          state.locked = true;
-          state.mode = mode;
-          state.activeRunId = runId;
-          state.activeHoldMs = 0;
-          renderStatus();
-
-          const effectiveMs = fail ? Math.min(durationMs, 260) : durationMs;
-          sim.timerId = setTimeout(() => {
-            const holdMs = Math.round((performance.now() - sim.activeLease.startedPerf) * 100) / 100;
-            sim.activeLease = null;
-            state.locked = false;
-            state.mode = "idle";
-            state.activeRunId = null;
-            state.activeHoldMs = 0;
-
-            if (fail) {
-              state.counters.error_released += 1;
-              const entry = {
-                timestamp: nowIsoMs(),
-                request_id: reqId,
-                run_id: runId,
-                mode,
-                status_code: 500,
-                outcome: "error_released",
-                hold_ms: holdMs,
-                detail: "Simulated job failure; lock released safely."
-              };
-              appendLogEntry(entry);
-              renderStatus();
-              resolve({ status: 500, body: entry });
-            } else {
-              state.counters.ok += 1;
-              const entry = {
-                timestamp: nowIsoMs(),
-                request_id: reqId,
-                run_id: runId,
-                mode,
-                status_code: 200,
-                outcome: "ok",
-                hold_ms: holdMs,
-                detail: "Completed and released slot."
-              };
-              appendLogEntry(entry);
-              renderStatus();
-              resolve({ status: 200, body: entry });
-            }
-          }, effectiveMs);
-        });
-      }
-
-      async function triggerJob(mode, durationMs, fail = false) {
-        const reqId = shortId("req");
-        if (state.standalone) {
-          return runSimulatedJob(mode, durationMs, fail, reqId);
-        }
-
-        const endpoint = mode === "training" ? "/api/jobs/training" : "/api/jobs/inference";
-        try {
-          const res = await fetch(endpoint, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ duration_ms: durationMs, fail, request_id: reqId })
-          });
-          const data = await res.json();
-          if (res.status === 409) {
-            triggerSpike("409");
-          } else if (res.status === 500) {
-            triggerSpike("500");
-          }
-          await pollStatus();
-          return { status: res.status, body: data };
-        } catch (_err) {
-          setConnectionMode(true);
-          return runSimulatedJob(mode, durationMs, fail, reqId);
-        }
-      }
-
-      async function triggerBurstTest() {
-        // 1件目の実行中ロックを確保し、続けて5件を同時発射して 409 Conflict を再現する
-        const firstPromise = triggerJob("training", 1400, false);
-        await new Promise((r) => setTimeout(r, 60));
-        const contenders = [
-          triggerJob("inference", 600, false),
-          triggerJob("training", 600, false),
-          triggerJob("inference", 600, false),
-          triggerJob("inference", 600, false),
-          triggerJob("training", 600, false)
-        ];
-        await Promise.all([firstPromise, ...contenders]);
-      }
-
-      async function resetCounters() {
-        if (state.standalone) {
-          if (sim.activeLease) {
-            triggerSpike("409");
-            appendLogEntry({
-              timestamp: nowIsoMs(),
-              request_id: shortId("rst"),
-              run_id: sim.activeLease.runId,
-              mode: "reset",
-              status_code: 409,
-              outcome: "conflict",
-              hold_ms: 0,
-              detail: "Cannot reset while exclusive lock is held."
-            });
-            return;
-          }
-          state.counters = { ok: 0, conflict: 0, error_released: 0 };
-          state.logs = [];
-          state.seenEventKeys.clear();
-          renderStatus();
-          renderLogs();
-          return;
-        }
-        try {
-          const res = await fetch("/api/reset", { method: "POST" });
-          if (res.status === 409) {
-            triggerSpike("409");
-            await pollStatus();
-            return;
-          }
-          if (res.ok) {
-            state.logs = [];
-            state.seenEventKeys.clear();
-            const snap = await res.json();
-            applySnapshot(snap);
-            renderLogs();
-          }
-        } catch (_err) {
-          setConnectionMode(true);
-        }
-      }
-
-      function exportEvidence() {
-        const format = el.exportFormat.value;
-        const stamp = nowIsoMs().replace(/[:.]/g, "-");
-        const payload = {
-          exported_at: nowIsoMs(),
-          connection_mode: state.standalone ? "standalone_sim" : "api_connected",
-          current_state: {
-            locked: state.locked,
-            mode: state.mode,
-            active_run_id: state.activeRunId
-          },
-          counters: state.counters,
-          events: state.logs
-        };
-
-        let content;
-        let mime;
-        let filename;
-
-        if (format === "txt") {
-          const lines = [
-            `GPU Exclusive Guard Evidence Log`,
-            `Exported At : ${payload.exported_at}`,
-            `Mode        : ${payload.connection_mode}`,
-            `Counters    : 200_OK=${state.counters.ok}, 409_CONFLICT=${state.counters.conflict}, ERROR_RELEASED=${state.counters.error_released}`,
-            `--- EVENTS (newest first) ---`
-          ];
-          for (const ev of state.logs) {
-            lines.push(
-              `${ev.timestamp} | HTTP ${ev.status_code} | mode=${ev.mode} | hold=${ev.hold_ms}ms | req=${ev.request_id} | ${ev.detail}`
-            );
-          }
-          content = lines.join("\n") + "\n";
-          mime = "text/plain;charset=utf-8";
-          filename = `gpu-guard-evidence-${stamp}.txt`;
-        } else {
-          content = JSON.stringify(payload, null, 2) + "\n";
-          mime = "application/json;charset=utf-8";
-          filename = `gpu-guard-evidence-${stamp}.json`;
-        }
-
-        const blob = new Blob([content], { type: mime });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
-      }
-
-      // --- Canvas リアルタイム波形風モニター ---
-      const MAX_POINTS = 180;
-      const samples = Array.from({ length: MAX_POINTS }, (_, idx) => ({
-        value: Math.sin(idx * 0.14) * 0.06,
-        mode: "idle",
-        marker: null
-      }));
-      let pendingMarker = null;
-      let phase = 0;
-
-      function triggerSpike(kind) {
-        state.lastSpikeKind = kind;
-        state.conflictFlashUntil = performance.now() + 900;
-        state.spikeIntensity = 1.0;
-        pendingMarker = kind;
-        renderStatus();
-      }
-
-      function pushWaveSample() {
-        phase += state.mode === "training" ? 0.34 : (state.mode === "inference" ? 0.24 : 0.11);
-        let amp = 0.07;
-        if (state.mode === "inference") amp = 0.48;
-        if (state.mode === "training") amp = 0.72;
-
-        let val =
-          Math.sin(phase) * amp +
-          Math.sin(phase * 2.3 + 0.8) * (amp * 0.35) +
-          (Math.random() - 0.5) * (state.locked ? 0.12 : 0.03);
-
-        if (state.spikeIntensity > 0.05) {
-          val = (Math.random() > 0.5 ? 1 : -1) * Math.min(0.96, 0.78 + state.spikeIntensity * 0.2);
-          state.spikeIntensity *= 0.78;
-        } else {
-          state.spikeIntensity = 0;
-        }
-
-        val = Math.max(-0.98, Math.min(0.98, val));
-        samples.push({
-          value: val,
-          mode: state.mode,
-          marker: pendingMarker
-        });
-        pendingMarker = null;
-        if (samples.length > MAX_POINTS) {
-          samples.shift();
-        }
-      }
-
-      function drawWave() {
+      // 記事 3 章: HTML5 Canvas へ nvidia_used_mib の時系列折れ線を描画
+      // 待機/解放=緑(#6fcf9c)、確保中=オレンジ(#ffa05a/#f28a3a)、409=赤スパイク(#e8705d)、500=破線
+      function drawReplayChart() {
         const canvas = el.waveCanvas;
         const rect = canvas.getBoundingClientRect();
         const dpr = window.devicePixelRatio || 1;
@@ -1088,61 +757,86 @@
         const ctx = canvas.getContext("2d");
         const w = canvas.width;
         const h = canvas.height;
-        const midY = h / 2;
-
         ctx.clearRect(0, 0, w, h);
         ctx.fillStyle = "#14171a";
         ctx.fillRect(0, 0, w, h);
 
-        // 背景グリッド
+        if (replay.events.length === 0) {
+          ctx.strokeStyle = "#262b31";
+          ctx.lineWidth = Math.max(1, dpr);
+          for (let i = 1; i < 8; i++) {
+            const x = (w / 8) * i;
+            ctx.beginPath();
+            ctx.moveTo(x, 0);
+            ctx.lineTo(x, h);
+            ctx.stroke();
+          }
+          for (let j = 1; j < 4; j++) {
+            const y = (h / 4) * j;
+            ctx.beginPath();
+            ctx.moveTo(0, y);
+            ctx.lineTo(w, y);
+            ctx.stroke();
+          }
+          ctx.fillStyle = "#a3a8ad";
+          ctx.font = `${Math.round(12 * dpr)}px sans-serif`;
+          ctx.textAlign = "center";
+          ctx.fillText("real_vram_log.jsonl を選択すると、実測 VRAM 推移と 409 スパイクを再生します", w / 2, h / 2);
+          ctx.textAlign = "left";
+          return;
+        }
+
+        const padL = 68 * dpr;
+        const padR = 24 * dpr;
+        const padT = 32 * dpr;
+        const padB = 26 * dpr;
+        const plotW = Math.max(20, w - padL - padR);
+        const plotH = Math.max(20, h - padT - padB);
+
+        const allUsed = replay.events.map((ev) => Number(ev.nvidia_used_mib) || 0);
+        const rawMin = Math.min(...allUsed);
+        const rawMax = Math.max(...allUsed);
+        const minMib = Math.max(0, Math.floor((rawMin - 150) / 100) * 100);
+        const maxMib = Math.max(minMib + 400, Math.ceil((rawMax + 250) / 100) * 100);
+        const toY = (mib) => padT + plotH - ((mib - minMib) / (maxMib - minMib)) * plotH;
+
+        ctx.font = `${Math.round(10 * dpr)}px monospace`;
+        ctx.fillStyle = "#a3a8ad";
         ctx.strokeStyle = "#262b31";
         ctx.lineWidth = Math.max(1, dpr);
-        const gridCols = 8;
-        const gridRows = 4;
-        for (let i = 1; i < gridCols; i++) {
-          const x = (w / gridCols) * i;
+
+        const ySteps = 4;
+        for (let j = 0; j <= ySteps; j++) {
+          const val = minMib + ((maxMib - minMib) / ySteps) * j;
+          const y = toY(val);
           ctx.beginPath();
-          ctx.moveTo(x, 0);
-          ctx.lineTo(x, h);
+          ctx.moveTo(padL, y);
+          ctx.lineTo(w - padR, y);
           ctx.stroke();
-        }
-        for (let j = 1; j < gridRows; j++) {
-          const y = (h / gridRows) * j;
-          ctx.beginPath();
-          ctx.moveTo(0, y);
-          ctx.lineTo(w, y);
-          ctx.stroke();
+          ctx.fillText(`${Math.round(val)} MiB`, 6 * dpr, y + 3 * dpr);
         }
 
-        // センターライン
-        ctx.strokeStyle = "#363c44";
-        ctx.beginPath();
-        ctx.moveTo(0, midY);
-        ctx.lineTo(w, midY);
-        ctx.stroke();
+        const total = replay.events.length;
+        const shown = replay.events.slice(0, Math.max(1, replay.cursor + 1));
+        const stepX = total > 1 ? plotW / (total - 1) : plotW;
 
-        // 波形本体
-        const stepX = w / (samples.length - 1);
-        for (let i = 1; i < samples.length; i++) {
-          const prev = samples[i - 1];
-          const curr = samples[i];
-          const x0 = (i - 1) * stepX;
-          const y0 = midY - prev.value * (h * 0.42);
-          const x1 = i * stepX;
-          const y1 = midY - curr.value * (h * 0.42);
+        for (let i = 1; i < shown.length; i++) {
+          const prev = shown[i - 1];
+          const curr = shown[i];
+          const x0 = padL + (i - 1) * stepX;
+          const y0 = toY(prev.nvidia_used_mib);
+          const x1 = padL + i * stepX;
+          const y1 = toY(curr.nvidia_used_mib);
 
-          if (curr.marker === "409" || prev.marker === "409") {
+          if (curr.status === 409) {
             ctx.strokeStyle = "#e8705d";
             ctx.lineWidth = 2.6 * dpr;
-          } else if (curr.mode === "training") {
-            ctx.strokeStyle = "#f28a3a";
-            ctx.lineWidth = 2.2 * dpr;
-          } else if (curr.mode === "inference") {
-            ctx.strokeStyle = "#ffa05a";
-            ctx.lineWidth = 2.0 * dpr;
+          } else if (curr.nvidia_used_mib > rawMin + 200 || String(curr.phase).includes("_alloc")) {
+            ctx.strokeStyle = String(curr.phase).includes("training") ? "#f28a3a" : "#ffa05a";
+            ctx.lineWidth = 2.4 * dpr;
           } else {
             ctx.strokeStyle = "#6fcf9c";
-            ctx.lineWidth = 1.6 * dpr;
+            ctx.lineWidth = 2.0 * dpr;
           }
 
           ctx.beginPath();
@@ -1151,63 +845,182 @@
           ctx.stroke();
         }
 
-        // 409 / 500 マーカー描画
-        ctx.font = `${Math.round(11 * dpr)}px monospace`;
-        for (let i = 0; i < samples.length; i++) {
-          const s = samples[i];
-          if (!s.marker) continue;
-          const x = i * stepX;
-          const y = midY - s.value * (h * 0.42);
+        for (let i = 0; i < shown.length; i++) {
+          const ev = shown[i];
+          const x = padL + i * stepX;
+          const y = toY(ev.nvidia_used_mib);
 
-          ctx.save();
-          ctx.strokeStyle = s.marker === "409" ? "rgba(232, 112, 93, 0.75)" : "rgba(255, 160, 90, 0.75)";
-          ctx.lineWidth = 1.4 * dpr;
-          if (s.marker === "500") {
+          if (ev.status === 409) {
+            const spikeTop = Math.max(padT + 10 * dpr, y - 34 * dpr);
+            ctx.save();
+            ctx.strokeStyle = "rgba(232, 112, 93, 0.8)";
+            ctx.lineWidth = 1.5 * dpr;
+            ctx.beginPath();
+            ctx.moveTo(x, padT);
+            ctx.lineTo(x, padT + plotH);
+            ctx.stroke();
+
+            ctx.strokeStyle = "#e8705d";
+            ctx.lineWidth = 2.2 * dpr;
+            ctx.beginPath();
+            ctx.moveTo(x - 4 * dpr, y);
+            ctx.lineTo(x, spikeTop);
+            ctx.lineTo(x + 4 * dpr, y);
+            ctx.stroke();
+
+            ctx.fillStyle = "#e8705d";
+            ctx.beginPath();
+            ctx.arc(x, spikeTop, 3.8 * dpr, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillText("409", Math.min(w - padR - 22 * dpr, x + 5 * dpr), spikeTop + 3 * dpr);
+            ctx.restore();
+          } else if (ev.status === 500) {
+            ctx.save();
+            ctx.strokeStyle = "rgba(255, 160, 90, 0.85)";
+            ctx.lineWidth = 1.4 * dpr;
             ctx.setLineDash([4 * dpr, 4 * dpr]);
+            ctx.beginPath();
+            ctx.moveTo(x, padT);
+            ctx.lineTo(x, padT + plotH);
+            ctx.stroke();
+            ctx.fillStyle = "#ffa05a";
+            ctx.fillText("500", Math.min(w - padR - 24 * dpr, x + 4 * dpr), padT + 12 * dpr);
+            ctx.restore();
           }
-          ctx.beginPath();
-          ctx.moveTo(x, 0);
-          ctx.lineTo(x, h);
-          ctx.stroke();
 
-          ctx.fillStyle = s.marker === "409" ? "#e8705d" : "#ffa05a";
+          ctx.fillStyle = ev.status === 409 ? "#e8705d" : (ev.nvidia_used_mib > rawMin + 200 ? "#ffa05a" : "#6fcf9c");
           ctx.beginPath();
-          ctx.arc(x, y, 4.2 * dpr, 0, Math.PI * 2);
+          ctx.arc(x, y, 3.6 * dpr, 0, Math.PI * 2);
           ctx.fill();
 
-          const labelX = Math.min(w - 30 * dpr, Math.max(4 * dpr, x + 4 * dpr));
-          ctx.fillText(s.marker, labelX, 14 * dpr);
-          ctx.restore();
+          if (ev.nvidia_used_mib === rawMax && ev.status === 200) {
+            ctx.fillStyle = "#ffd9bd";
+            ctx.fillText(`${ev.nvidia_used_mib} MiB`, Math.max(padL, x - 24 * dpr), y - 8 * dpr);
+          }
         }
+
+        const latest = shown[shown.length - 1];
+        const torchLabel = latest.torch_allocated_mib === null ? "null" : `${latest.torch_allocated_mib} MiB`;
+        const summary = `step ${shown.length}/${total} | used ${latest.nvidia_used_mib} MiB | free ${latest.nvidia_free_mib} MiB | torch ${torchLabel}`;
+        ctx.fillStyle = "#bfe8f2";
+        ctx.fillText(summary, padL, 16 * dpr);
+        ctx.fillStyle = "#a3a8ad";
+        ctx.fillText(`+${Number(latest.t_ms).toFixed(1)} ms`, Math.max(padL, w - padR - 72 * dpr), h - 6 * dpr);
       }
 
-      let lastSampleTime = 0;
-      function tick(ts) {
-        if (ts - lastSampleTime >= 55) {
-          pushWaveSample();
-          lastSampleTime = ts;
-        }
-        drawWave();
-        if (state.conflictFlashUntil > 0 && performance.now() >= state.conflictFlashUntil) {
-          state.conflictFlashUntil = 0;
-          renderStatus();
-        }
-        requestAnimationFrame(tick);
+      function updateButtons() {
+        const hasEvents = replay.events.length > 0;
+        el.btnReplayPlay.disabled = !hasEvents || replay.playing;
+        el.btnReplayStop.disabled = !replay.playing;
       }
 
-      el.btnInfer.addEventListener("click", () => triggerJob("inference", 1200, false));
-      el.btnTrain.addEventListener("click", () => triggerJob("training", 2200, false));
-      el.btnBurst.addEventListener("click", () => triggerBurstTest());
-      el.btnExport.addEventListener("click", () => exportEvidence());
-      el.btnFailTest.addEventListener("click", () => triggerJob("training", 250, true));
-      el.btnReset.addEventListener("click", () => resetCounters());
+      // 記事 3 章: JSONL の 1 イベントごとに上部ステータス・累計カウンター・下部イベントログを同期更新
+      // ※ 200 OK の件数はジョブ成功数ではなく、JSONL 上の status=200 計測ステップ数（9 件中 6 件）
+      function applyReplayStep(idx) {
+        if (!replay.events.length) return;
+        const clamped = Math.max(0, Math.min(idx, replay.events.length - 1));
+        replay.cursor = clamped;
+        const slice = replay.events.slice(0, clamped + 1);
+        const curr = slice[slice.length - 1];
 
-      setConnectionMode(state.standalone);
+        let ok = 0;
+        let conflict = 0;
+        let errRel = 0;
+        for (const ev of slice) {
+          if (ev.status === 200) ok += 1;
+          else if (ev.status === 409) conflict += 1;
+          else if (ev.status >= 500) errRel += 1;
+        }
+
+        state.mode = inferReplayMode(curr.phase);
+        state.locked = String(curr.phase).includes("_alloc") || curr.status === 409;
+        state.activePhase = curr.phase;
+        state.stepElapsedMs = Number(curr.elapsed_ms || 0);
+        state.counters = { ok, conflict, error_released: errRel };
+        state.lastSpikeKind = curr.status === 409 ? "409" : (curr.status >= 500 ? "500" : null);
+
+        state.logs = slice
+          .slice()
+          .reverse()
+          .map((ev) => {
+            const torchTxt = ev.torch_allocated_mib === null ? "null" : `${ev.torch_allocated_mib} MiB`;
+            return {
+              timestamp: `+${Number(ev.t_ms).toFixed(2)} ms`,
+              status_code: ev.status,
+              mode: ev.phase,
+              hold_ms: Number(ev.elapsed_ms || 0),
+              vram_pair: `${ev.nvidia_used_mib}/${ev.nvidia_free_mib} MiB`,
+              detail: `${ev.note} (torch: ${torchTxt})`
+            };
+          });
+
+        el.connBadge.classList.add("replay");
+        el.connText.textContent = "LOG REPLAY";
+        el.replayStatus.textContent = `${replay.fileName} (${clamped + 1} / ${replay.events.length} events)`;
+        renderStatus();
+        renderLogs();
+        drawReplayChart();
+      }
+
+      function stopReplay() {
+        if (replay.timerId !== null) {
+          clearInterval(replay.timerId);
+          replay.timerId = null;
+        }
+        replay.playing = false;
+        updateButtons();
+      }
+
+      function startReplay(restartIfDone = true) {
+        if (!replay.events.length) return;
+        stopReplay();
+        if (restartIfDone && replay.cursor >= replay.events.length - 1) {
+          replay.cursor = 0;
+        }
+        replay.playing = true;
+        applyReplayStep(replay.cursor);
+        updateButtons();
+
+        replay.timerId = setInterval(() => {
+          if (replay.cursor >= replay.events.length - 1) {
+            stopReplay();
+            return;
+          }
+          applyReplayStep(replay.cursor + 1);
+        }, 420);
+      }
+
+      el.jsonlFileInput.addEventListener("change", (event) => {
+        const file = event.target.files && event.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          try {
+            const events = parseJsonlEvents(String(reader.result || ""));
+            replay.events = events;
+            replay.fileName = file.name;
+            replay.cursor = 0;
+            startReplay(false);
+          } catch (err) {
+            stopReplay();
+            el.replayStatus.textContent = `読込エラー: ${err.message}`;
+          }
+        };
+        reader.onerror = () => {
+          stopReplay();
+          el.replayStatus.textContent = "読込エラー: ファイルを読み込めませんでした";
+        };
+        reader.readAsText(file, "utf-8");
+      });
+
+      el.btnReplayPlay.addEventListener("click", () => startReplay(true));
+      el.btnReplayStop.addEventListener("click", () => stopReplay());
+      window.addEventListener("resize", drawReplayChart);
+
       renderStatus();
       renderLogs();
-      pollStatus();
-      setInterval(pollStatus, 250);
-      requestAnimationFrame(tick);
+      updateButtons();
+      drawReplayChart();
     })();
   </script>
 </body>
