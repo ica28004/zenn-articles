@@ -214,13 +214,13 @@ except Exception as e:
 
 等幅の固定幅にしてしまえば、本来は最長の文字列（たとえば `WEEK`＋ゲージ 8 文字＋`100%`＋`›12/31 23:59`）から必要な文字数を先に足し算できる話でした。次からは「最長の表示から幅を計算し、手元で確かめてから画面を見比べる」手順を徹底しようと思います。
 
-### 参考にした OSS（考え方のみ参照・コード非流用）
+### 先人のツールへの感謝
 
-設計の参考にしたツールは以下の 3 つです。コードは持ち込まず、表現や状態保持の考え方だけを取り入れて自分で実装しました。
+見た目の肝になった点字の目盛りも、「最後の値を覚える」工夫も、私が思いついたものではありません。Claude Code の残量表示を先に形にしてくれた次のツールから、そのまま学ばせてもらいました。コードは自分で書き直しましたが、アイデアはほぼこの方々のものです。ありがとうございます。
 
-- [ccstatus](https://docs.rs/crate/ccstatus)（点字による目盛り表現、「最後の値を覚える」考え方）
-- [Owloops/claude-powerline](https://github.com/Owloops/claude-powerline)（50% / 80% などのしきい値表現の考え方）
-- [sirmalloc/ccstatusline](https://github.com/sirmalloc/ccstatusline)（ステータスライン構成の考え方）
+- [ccstatus](https://docs.rs/crate/ccstatus):点字の目盛りと、起動直後も前回の値を出す工夫。この記事の見た目の元です
+- [Owloops/claude-powerline](https://github.com/Owloops/claude-powerline):使用率に応じて色と記号を変える見せ方
+- [sirmalloc/ccstatusline](https://github.com/sirmalloc/ccstatusline):表示を部品として組み合わせる考え方
 
 ---
 
