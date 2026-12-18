@@ -3,7 +3,7 @@ title: "コードを知らなくても曲はできた：適当に弾いたギタ
 emoji: "🎸"
 type: "idea"
 topics: ["mcp", "studioone", "dtm", "ai", "gemini"]
-published: false
+published: true
 ---
 
 ## はじめに
